@@ -48,6 +48,8 @@
   "removeAttachment": "Remover anexo",
   "addCaption": "Adicionar legenda…",
   "noApprovedTemplates": "Nenhum template aprovado",
+  "searchTemplatePlaceholder": "Buscar template pelo nome",
+  "noTemplateMatch": "Nenhum template com esse nome",
   "preview": "Pré-visualização",
   "readTranscription": "Ler transcrição",
   "hideTranscription": "Ocultar transcrição",

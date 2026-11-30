@@ -48,6 +48,8 @@
   "removeAttachment": "Remove attachment",
   "addCaption": "Add a caption…",
   "noApprovedTemplates": "No approved templates",
+  "searchTemplatePlaceholder": "Search template by name",
+  "noTemplateMatch": "No template matches this name",
   "preview": "Preview",
   "readTranscription": "Read transcription",
   "hideTranscription": "Hide transcription",
