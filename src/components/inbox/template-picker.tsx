@@ -21,8 +21,10 @@ import {
   ChevronRight,
   LayoutTemplate,
   Loader2,
+  Search,
 } from "lucide-react";
 import { extractVariableIndices } from "@/lib/whatsapp/template-validators";
+import { filterTemplatesByName } from "@/lib/inbox/template-filter";
 
 export interface TemplateSendValues {
   body: string[];
@@ -89,6 +91,8 @@ export function TemplatePicker({
   const [params, setParams] = useState<string[]>([]);
   const [headerText, setHeaderText] = useState<string>("");
   const [buttonParams, setButtonParams] = useState<Record<number, string>>({});
+  // Busca rápida por nome: conexões com muitos templates ficam difíceis de percorrer.
+  const [search, setSearch] = useState("");
 
   useEffect(() => {
     if (!open) return;
@@ -96,6 +100,7 @@ export function TemplatePicker({
     let cancelled = false;
     (async () => {
       setLoading(true);
+      setSearch("");
       // Conexão mudou (ou reabriu): limpa qualquer template já selecionado
       // p/ não vazar a escolha de outra conexão.
       setSelected(null);
@@ -187,6 +192,10 @@ export function TemplatePicker({
     () => (selected ? collectVariableSlots(selected) : null),
     [selected],
   );
+  const visibleTemplates = useMemo(
+    () => filterTemplatesByName(templates, search),
+    [templates, search],
+  );
   const canConfirm =
     !!selected &&
     !!slots &&
@@ -211,6 +220,20 @@ export function TemplatePicker({
           </DialogDescription>
         </DialogHeader>
 
+        {!selected && !loading && templates.length > 0 && (
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              autoFocus
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t("searchTemplatePlaceholder")}
+              aria-label={t("searchTemplatePlaceholder")}
+              className="border-border bg-muted pl-8 text-foreground placeholder:text-muted-foreground"
+            />
+          </div>
+        )}
+
         {!selected ? (
           <div className="max-h-[60vh] space-y-2 overflow-y-auto">
             {loading ? (
@@ -225,8 +248,12 @@ export function TemplatePicker({
                   from Settings → Templates.
                 </p>
               </div>
+            ) : visibleTemplates.length === 0 ? (
+              <p className="py-6 text-center text-sm text-muted-foreground">
+                {t("noTemplateMatch")}
+              </p>
             ) : (
-              templates.map((t) => (
+              visibleTemplates.map((t) => (
                 <button
                   key={t.id}
                   type="button"
