@@ -11,16 +11,23 @@ const SELECT_FIELDS =
 const MAX_BROADCASTS_PER_TICK = 20
 const PER_BROADCAST_LIMIT = 150 // recipients por broadcast por tick
 const GLOBAL_RECIPIENT_CAP = 300 // teto total de envios por tick (anti-timeout / rate limit Meta)
+// Prazo do tick para reservar novos recipients. O curl do sidecar espera
+// bem mais que isso (docker-compose.yml), e o lease da reserva (send-engine)
+// é bem maior que os dois.
+const TICK_BUDGET_MS = 45_000
 
 /**
  * Cron de broadcast agendado. Batido por scheduler externo (sidecar) a cada
  * ~1 min com header `x-cron-secret` = AUTOMATION_CRON_SECRET (mesmo secret
  * dos crons de automations/flows). Por tick:
  *   1. claim das broadcasts 'scheduled' vencidas → 'sending' (lock por linha)
- *   2. drena recipients 'pending' das 'sending' (inclui as recém-claimed e
- *      as retomadas de ticks anteriores), respeitando um teto global
- * Idempotente: o engine só toca recipients 'pending'. O sidecar é sequencial
- * (curl aguarda a resposta), então não há ticks sobrepostos.
+ *   2. drena recipients 'pending' das 'sending' (recém-claimed, retomadas de
+ *      ticks anteriores, webhook e "Enviar agora" do navegador), respeitando
+ *      teto global e prazo
+ * Ticks podem se sobrepor entre si e com o loop do navegador (curl que
+ * desiste por timeout não interrompe o handler; restart). Isso é seguro
+ * porque todo remetente reserva cada recipient de forma atômica antes de
+ * enviar (claim_broadcast_recipients, migration 095).
  */
 export async function GET(request: Request) {
   const expected = process.env.AUTOMATION_CRON_SECRET
@@ -40,6 +47,7 @@ export async function GET(request: Request) {
   }
 
   const admin = supabaseAdmin()
+  const tickStart = Date.now()
 
   // TTL da idempotência de webhook-broadcast (mig 075): eventos > 24h saem —
   // depois disso, a mesma X-Idempotency-Key volta a disparar (aceito por
@@ -94,11 +102,12 @@ export async function GET(request: Request) {
   let sent = 0
   let failed = 0
   let budget = GLOBAL_RECIPIENT_CAP
+  const deadline = tickStart + TICK_BUDGET_MS
 
   for (const b of sending ?? []) {
-    if (budget <= 0) break
+    if (budget <= 0 || Date.now() >= deadline) break
     const limit = Math.min(PER_BROADCAST_LIMIT, budget)
-    const r = await drainBroadcast(admin, b as ScheduledBroadcastRow, limit)
+    const r = await drainBroadcast(admin, b as ScheduledBroadcastRow, limit, { deadline })
     sent += r.sent
     failed += r.failed
     budget -= r.sent + r.failed

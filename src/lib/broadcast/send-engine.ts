@@ -38,18 +38,43 @@ export interface DrainResult {
   finalized: boolean
 }
 
+/** Recipients reservados por vez. Pequeno para o prazo do tick ser checado
+ * com frequência e para um processo que cai segurar poucas linhas. */
+export const CLAIM_CHUNK = 10
+
+/**
+ * Validade da reserva (segundos). Precisa ficar bem acima do tempo de um
+ * chunk: se vencer com o envio ainda em curso, outra execução pega a mesma
+ * linha e manda de novo. O fetch à Meta não tem timeout, então um chunk
+ * travado por mais que isso ainda pode gerar duplicata.
+ */
+export const CLAIM_LEASE_SECONDS = 600
+
+export interface DrainOptions {
+  /** Epoch ms a partir do qual não se reserva mais nenhum chunk. */
+  deadline?: number
+}
+
+type ContactRow = { id: string; phone?: string; name?: string; email?: string; company?: string }
+type RecipientRow = { id: string; contact: unknown }
+
 /**
  * Drena até `limit` recipients pendentes de UMA broadcast e envia via Meta.
  * Server-only (usa client service-role). Isolamento de tenant: carrega o
- * whatsapp_config PELO account_id da broadcast — nunca global. Idempotente:
- * só toca recipients 'pending', então um tick interrompido é retomado no
- * próximo. Contadores do broadcast saem do trigger agregado (migration 005);
- * aqui só mudamos status de recipient/broadcast.
+ * whatsapp_config PELO account_id da broadcast — nunca global.
+ *
+ * Concorrência: cada recipient é reservado pela RPC claim_broadcast_recipients
+ * (UPDATE ... FOR UPDATE SKIP LOCKED, migration 032) antes do envio, então
+ * dois drains simultâneos da mesma broadcast nunca mandam para o mesmo
+ * recipient. O resultado é gravado logo após cada envio, e só sobre linha
+ * ainda 'pending' sem whatsapp_message_id — nada sobrescreve um envio feito.
+ * Contadores do broadcast saem do trigger agregado (migration 005).
  */
 export async function drainBroadcast(
   admin: SupabaseClient,
   broadcast: ScheduledBroadcastRow,
   limit: number,
+  opts: DrainOptions = {},
 ): Promise<DrainResult> {
   const language = broadcast.template_language || 'en_US'
 
@@ -62,65 +87,32 @@ export async function drainBroadcast(
     broadcast.connection_id,
   ).catch(() => null)
 
-  // ── Carrega até `limit` recipients pendentes (+ contato) ───────
-  const { data: pending, error: pendErr } = await admin
-    .from('broadcast_recipients')
-    .select('id, contact:contacts(*)')
-    .eq('broadcast_id', broadcast.id)
-    .eq('status', 'pending')
-    .limit(limit)
-
-  if (pendErr) {
-    console.error(`[broadcast-cron] fetch pending failed ${broadcast.id}:`, pendErr.message)
-    return { sent: 0, failed: 0, hasMore: true, finalized: false }
-  }
-
-  const batch = pending ?? []
-
-  // Sem config/token válido: marca este lote como falho e finaliza a
-  // broadcast como 'failed' (não fica em loop reprocessando).
+  // Sem config/token válido, ou provedor sem broadcast em massa (Evolution
+  // não dispara em massa — risco de ban): reserva um lote, marca como falho
+  // e finaliza a broadcast como 'failed' (não fica em loop reprocessando).
+  let accessToken: string | null = null
+  let configError: string | null = null
   if (!config?.phone_number_id || !config?.access_token) {
-    if (batch.length > 0) {
-      await admin
-        .from('broadcast_recipients')
-        .update({ status: 'failed', error_message: 'WhatsApp not configured for this account' })
-        .in('id', batch.map((r) => r.id))
+    configError = 'WhatsApp not configured for this account'
+  } else {
+    try {
+      accessToken = decrypt(config.access_token)
+    } catch {
+      configError = 'Failed to decrypt access token'
     }
-    await admin.from('broadcasts').update({ status: 'failed' }).eq('id', broadcast.id)
-    return { sent: 0, failed: batch.length, hasMore: false, finalized: true }
+    if (!configError && !capabilitiesFor(config.provider).massBroadcast) {
+      configError = 'Broadcast em massa não suportado neste provedor'
+    }
   }
 
-  let accessToken: string
-  try {
-    accessToken = decrypt(config.access_token)
-  } catch {
-    if (batch.length > 0) {
-      await admin
-        .from('broadcast_recipients')
-        .update({ status: 'failed', error_message: 'Failed to decrypt access token' })
-        .in('id', batch.map((r) => r.id))
+  if (configError || !accessToken || !config) {
+    const claimed = await claimRecipients(admin, broadcast.id, limit)
+    if (claimed === null) return { sent: 0, failed: 0, hasMore: true, finalized: false }
+    if (claimed.length > 0) {
+      await markFailed(admin, claimed, configError ?? 'Unknown error')
     }
     await admin.from('broadcasts').update({ status: 'failed' }).eq('id', broadcast.id)
-    return { sent: 0, failed: batch.length, hasMore: false, finalized: true }
-  }
-
-  // Broadcast em massa é capability só do Meta (Evolution não dispara em
-  // massa — risco de ban). Conexão sem essa capability falha o lote.
-  if (!capabilitiesFor(config.provider).massBroadcast) {
-    if (batch.length > 0) {
-      await admin
-        .from('broadcast_recipients')
-        .update({ status: 'failed', error_message: 'Broadcast em massa não suportado neste provedor' })
-        .in('id', batch.map((r) => r.id))
-    }
-    await admin.from('broadcasts').update({ status: 'failed' }).eq('id', broadcast.id)
-    return { sent: 0, failed: batch.length, hasMore: false, finalized: true }
-  }
-
-  // Nada pendente — finaliza se ainda não finalizou.
-  if (batch.length === 0) {
-    await finalizeIfDone(admin, broadcast.id)
-    return { sent: 0, failed: 0, hasMore: false, finalized: true }
+    return { sent: 0, failed: claimed.length, hasMore: false, finalized: true }
   }
 
   // ── Template row (1x) ──────────────────────────────────────────
@@ -137,99 +129,124 @@ export async function drainBroadcast(
     tplQuery = tplQuery.eq('connection_id', broadcast.connection_id)
   const { data: rawTemplate } = await tplQuery.maybeSingle()
   const templateRow = rawTemplate && isMessageTemplate(rawTemplate) ? rawTemplate : null
-
-  // ── Resolve variáveis por contato ──────────────────────────────
-  const contactIds = batch
-    .map((r) => (r.contact as unknown as { id?: string } | null)?.id)
-    .filter((id): id is string => Boolean(id))
-  const customValues = await fetchCustomValueIndex(admin, contactIds)
   const variables = broadcast.template_variables ?? {}
 
-  // Recipients sem telefone falham direto; o resto vai pro envio.
-  const sendable: { recipientId: string; contactId: string; input: BroadcastRecipientInput }[] = []
-  const noPhoneIds: string[] = []
-  for (const r of batch) {
-    const contact = r.contact as unknown as
-      | { id: string; phone?: string; name?: string; email?: string; company?: string }
-      | null
-    if (!contact?.phone) {
-      noPhoneIds.push(r.id)
-      continue
-    }
-    sendable.push({
-      recipientId: r.id,
-      contactId: contact.id,
-      input: {
-        phone: contact.phone,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        params: resolveVariables(variables, contact as any, customValues.get(contact.id)),
-      },
-    })
-  }
-
   let sent = 0
-  let failed = noPhoneIds.length
+  let failed = 0
+  let processed = 0
 
-  if (noPhoneIds.length > 0) {
-    await admin
+  // ── Reserva e envia em chunks até o limite ou o prazo ──────────
+  // O prazo só é checado antes de reservar: um chunk reservado é sempre
+  // enviado até o fim, senão as linhas ficariam presas até o lease vencer.
+  while (processed < limit) {
+    if (opts.deadline !== undefined && Date.now() >= opts.deadline) break
+
+    const claimedIds = await claimRecipients(
+      admin,
+      broadcast.id,
+      Math.min(CLAIM_CHUNK, limit - processed),
+    )
+    if (claimedIds === null) return { sent, failed, hasMore: true, finalized: false }
+    if (claimedIds.length === 0) break
+    processed += claimedIds.length
+
+    const { data: rows, error: rowsErr } = await admin
       .from('broadcast_recipients')
-      .update({ status: 'failed', error_message: 'No phone number on contact' })
-      .in('id', noPhoneIds)
-  }
+      .select('id, contact:contacts(*)')
+      .in('id', claimedIds)
+    if (rowsErr) {
+      // Sem os contatos não há o que enviar; as linhas voltam a ficar
+      // elegíveis quando o lease vencer.
+      console.error(`[broadcast-cron] fetch claimed failed ${broadcast.id}:`, rowsErr.message)
+      return { sent, failed, hasMore: true, finalized: false }
+    }
+    const batch = (rows ?? []) as RecipientRow[]
 
-  // ── Envia o lote (lib compartilhada) ───────────────────────────
-  if (sendable.length > 0) {
-    const { results } = await sendRecipients({
-      phoneNumberId: config.phone_number_id,
-      accessToken,
-      templateName: broadcast.template_name,
-      language,
-      templateRow,
-      recipients: sendable.map((s) => s.input),
-    })
+    // ── Resolve variáveis por contato ────────────────────────────
+    const contactIds = batch
+      .map((r) => (r.contact as { id?: string } | null)?.id)
+      .filter((id): id is string => Boolean(id))
+    const customValues = await fetchCustomValueIndex(admin, contactIds)
 
-    // results na mesma ordem do input → zip por índice.
-    const nowIso = new Date().toISOString()
-    // Contatos alcançados neste tick, para a marcação de tag no fim.
-    const contatosEnviados: string[] = []
-    for (let i = 0; i < sendable.length; i++) {
-      const { recipientId, contactId } = sendable[i]
-      const result = results[i]
-      if (result?.status === 'sent') {
-        sent++
-        if (contactId) contatosEnviados.push(contactId)
-        await admin
-          .from('broadcast_recipients')
-          .update({
-            status: 'sent',
-            sent_at: nowIso,
-            whatsapp_message_id: result.whatsapp_message_id ?? null,
-            error_message: null,
-          })
-          .eq('id', recipientId)
-      } else {
-        failed++
-        await admin
-          .from('broadcast_recipients')
-          .update({ status: 'failed', error_message: result?.error ?? 'Unknown error' })
-          .eq('id', recipientId)
+    // Recipients sem telefone falham direto; o resto vai pro envio.
+    const sendable: { recipientId: string; contactId: string; input: BroadcastRecipientInput }[] = []
+    const noPhoneIds: string[] = []
+    for (const r of batch) {
+      const contact = r.contact as ContactRow | null
+      if (!contact?.phone) {
+        noPhoneIds.push(r.id)
+        continue
       }
+      sendable.push({
+        recipientId: r.id,
+        contactId: contact.id,
+        input: {
+          phone: contact.phone,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          params: resolveVariables(variables, contact as any, customValues.get(contact.id)),
+        },
+      })
     }
 
-    // Marca a tag do disparo por TICK, não no fim da broadcast: o cron drena em
-    // lotes e pode levar vários ticks, então marcar aqui garante que ninguém
-    // fique de fora se o processo parar no meio.
-    await tagBroadcastRecipients(admin, {
-      tagName: broadcast.tag_name,
-      contactIds: contatosEnviados,
-      accountId: broadcast.account_id,
-      userId: broadcast.user_id ?? '',
-      // Cron roda como service role, sem papel de usuário: pode criar a tag.
-      canCreateTags: true,
-    })
+    if (noPhoneIds.length > 0) {
+      failed += noPhoneIds.length
+      await markFailed(admin, noPhoneIds, 'No phone number on contact')
+    }
+
+    if (sendable.length === 0) continue
+
+    // Contatos alcançados neste chunk, para a marcação de tag.
+    const contatosEnviados: string[] = []
+
+    // ── Envia o chunk, gravando cada resultado logo após o envio ──
+    // Se a gravação de um envio feito falhar, recordSent lança e o drain para:
+    // seguir enviando com o banco fora acumularia linhas que voltam a ser
+    // reservadas (e reenviadas) quando o lease vencer.
+    try {
+      await sendRecipients({
+        phoneNumberId: config.phone_number_id,
+        accessToken,
+        templateName: broadcast.template_name,
+        language,
+        templateRow,
+        recipients: sendable.map((s) => s.input),
+        onResult: async (index, result) => {
+          const { recipientId, contactId } = sendable[index]
+          if (result.status === 'sent') {
+            sent++
+            if (contactId) contatosEnviados.push(contactId)
+            await recordSent(admin, recipientId, result.whatsapp_message_id ?? null)
+          } else {
+            failed++
+            await markFailed(admin, [recipientId], result.error ?? 'Unknown error')
+          }
+        },
+      })
+    } catch (err) {
+      console.error(
+        `[broadcast-cron] drain interrompido ${broadcast.id}:`,
+        err instanceof Error ? err.message : err,
+      )
+      return { sent, failed, hasMore: true, finalized: false }
+    } finally {
+      // Marca a tag do disparo por chunk, não no fim da broadcast: o cron
+      // drena em vários ticks, então marcar aqui garante que ninguém fique de
+      // fora se o processo parar no meio (inclusive quando o drain é
+      // interrompido acima — quem recebeu, recebeu).
+      await tagBroadcastRecipients(admin, {
+        tagName: broadcast.tag_name,
+        contactIds: contatosEnviados,
+        accountId: broadcast.account_id,
+        userId: broadcast.user_id ?? '',
+        // Cron roda como service role, sem papel de usuário: pode criar a tag.
+        canCreateTags: true,
+      })
+    }
   }
 
   // ── Sobrou pendente? Se não, finaliza a broadcast ──────────────
+  // Conta também os reservados por outro drain ainda em curso: a broadcast
+  // só fecha quando nenhum recipient está 'pending'.
   const { count: remaining } = await admin
     .from('broadcast_recipients')
     .select('id', { count: 'exact', head: true })
@@ -244,6 +261,79 @@ export async function drainBroadcast(
   }
 
   return { sent, failed, hasMore, finalized }
+}
+
+/**
+ * Reserva até `limit` recipients pendentes via RPC atômica. Devolve os ids
+ * reservados, ou null se a RPC falhou (o chamador encerra o tick sem enviar).
+ */
+async function claimRecipients(
+  admin: SupabaseClient,
+  broadcastId: string,
+  limit: number,
+): Promise<string[] | null> {
+  if (limit <= 0) return []
+  const { data, error } = await admin.rpc('claim_broadcast_recipients', {
+    p_broadcast_id: broadcastId,
+    p_limit: limit,
+    p_lease_seconds: CLAIM_LEASE_SECONDS,
+  })
+  if (error) {
+    console.error(`[broadcast-cron] claim failed ${broadcastId}:`, error.message)
+    return null
+  }
+  return ((data ?? []) as { id: string }[]).map((r) => r.id)
+}
+
+/** Tentativas de gravar um envio feito antes de desistir do drain. */
+const RECORD_SENT_ATTEMPTS = 3
+
+/**
+ * Grava o envio feito (status 'sent' + whatsapp_message_id). Tenta algumas
+ * vezes e, se não conseguir, loga o id da mensagem e lança: a linha fica
+ * 'pending' com reserva, e o lease vencido a devolveria para reenvio.
+ */
+async function recordSent(
+  admin: SupabaseClient,
+  recipientId: string,
+  whatsappMessageId: string | null,
+): Promise<void> {
+  let lastError = 'unknown'
+  for (let attempt = 1; attempt <= RECORD_SENT_ATTEMPTS; attempt++) {
+    const { error } = await admin
+      .from('broadcast_recipients')
+      .update({
+        status: 'sent',
+        sent_at: new Date().toISOString(),
+        whatsapp_message_id: whatsappMessageId,
+        error_message: null,
+      })
+      .eq('id', recipientId)
+      .eq('status', 'pending')
+    if (!error) return
+    lastError = error.message
+  }
+  console.error(
+    `[broadcast-cron] envio feito sem registro: recipient=${recipientId} wamid=${whatsappMessageId}: ${lastError}`,
+  )
+  throw new Error(`failed to record sent recipient ${recipientId}`)
+}
+
+/**
+ * Marca recipients como 'failed'. Só toca linha ainda 'pending' e sem
+ * whatsapp_message_id: um recipient já enviado nunca vira falha.
+ */
+async function markFailed(
+  admin: SupabaseClient,
+  ids: string[],
+  errorMessage: string,
+): Promise<void> {
+  await admin
+    .from('broadcast_recipients')
+    .update({ status: 'failed', error_message: errorMessage })
+    .in('id', ids)
+    .eq('status', 'pending')
+    .is('whatsapp_message_id', null)
 }
 
 /**
