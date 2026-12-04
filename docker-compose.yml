@@ -32,8 +32,10 @@ services:
       - NODE_ENV=production
 
   # Scheduler interno — pinga os endpoints de cron (broadcast agendado +
-  # automations + flows) em loop SEQUENCIAL (curl aguarda a resposta, então
-  # não há ticks sobrepostos). Usa AUTOMATION_CRON_SECRET (mesmo secret dos 3
+  # automations + flows + ...). Cada loop é sequencial (curl aguarda a
+  # resposta), mas um curl que desiste por -m não interrompe o handler no app:
+  # o tick seguinte pode rodar em paralelo com ele. Por isso o -m de cada loop
+  # cobre o tempo da rota. Usa AUTOMATION_CRON_SECRET (mesmo secret dos 3
   # crons) via header x-cron-secret. Fala com app:3000 pela rede interna —
   # nada na internet. CRON_INTERVAL (default 60s) controla a cadência.
   # $$VAR escapa para $VAR no shell do container (lê o env em runtime).
@@ -86,11 +88,18 @@ services:
             curl -fsS -m 30 -H "x-cron-secret: $$AUTOMATION_CRON_SECRET" "http://app:3000/api/whatsapp/evolution/cron" >/dev/null 2>&1 || true
             sleep "$$EVOLUTION_CRON_INTERVAL"
           done ) &
-        # Loop PADRÃO para os demais crons (broadcasts, automations, flows,
+        # Loop DEDICADO do broadcast agendado/webhook. A rota para de reservar
+        # destinatários aos 45s; -m 120 cobre o último lote em curso. Em loop
+        # próprio para um tick longo não atrasar os demais crons.
+        ( while true; do
+            curl -fsS -m 120 -H "x-cron-secret: $$AUTOMATION_CRON_SECRET" "http://app:3000/api/broadcasts/cron" >/dev/null 2>&1 || true
+            sleep "$$CRON_INTERVAL"
+          done ) &
+        # Loop PADRÃO para os demais crons (automations, flows,
         # conversations — sweep de desatribuição de conversa ociosa;
         # transcriptions — retry da transcrição de áudio).
         while true; do
-          for p in broadcasts automations flows conversations transcriptions; do
+          for p in automations flows conversations transcriptions; do
             curl -fsS -m 30 -H "x-cron-secret: $$AUTOMATION_CRON_SECRET" "http://app:3000/api/$$p/cron" >/dev/null 2>&1 || true
           done
           sleep "$$CRON_INTERVAL"

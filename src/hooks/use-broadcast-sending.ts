@@ -76,6 +76,12 @@ interface UseBroadcastSendingReturn {
 const SEND_BATCH_SIZE = 10;
 const SEND_BATCH_DELAY_MS = 1000;
 
+/** Tentativas de gravar um envio feito antes de interromper o disparo. */
+const RECORD_SENT_ATTEMPTS = 3;
+
+/** Erro de gravação de envio já feito — interrompe o loop sem marcar o lote. */
+class RecordSentError extends Error {}
+
 /** `broadcast_recipients` inserts are independent of the send rate. */
 const INSERT_BATCH_SIZE = 200;
 
@@ -411,34 +417,52 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
         return broadcast.id;
       }
 
-      // ── Step 4: Fetch recipients (joined contact) + preload custom values
+      // ── Step 4: Reserva e envia em lotes ─────────────────────────
+      // Cada lote é reservado pela RPC claim_broadcast_recipients (migration
+      // 095), a mesma que o cron usa: a broadcast fica 'sending' e o cron
+      // também a drena, então os dois dividem os destinatários sem repetir
+      // nenhum. Se a aba fechar no meio, o cron termina o que sobrou. Linhas
+      // reservadas e não gravadas só voltam após o lease padrão da função
+      // (600s); se a aba fechar com um lote já enviado e ainda não gravado,
+      // esse lote (até SEND_BATCH_SIZE contatos) é reenviado pelo cron.
+      // Toda escrita de resultado só toca recipient ainda 'pending' sem
+      // whatsapp_message_id: um envio já registrado nunca é sobrescrito.
       setProgress(30);
-      const { data: recipients, error: recipientsFetchError } = await supabase
-        .from('broadcast_recipients')
-        .select('*, contact:contacts(*)')
-        .eq('broadcast_id', broadcast.id);
-
-      if (recipientsFetchError || !recipients) {
-        throw new Error('Failed to fetch broadcast recipients');
-      }
-
-      // One bulk fetch of custom values for every contact in this
-      // broadcast, avoiding N+1 during the send loop.
-      const contactIds = recipients
-        .map((r) => r.contact?.id)
-        .filter((id): id is string => Boolean(id));
-      const customValueIndex = await fetchCustomValueIndex(
-        supabase,
-        contactIds,
-      );
-
-      let failedCount = 0;
-      const totalRecipients = recipients.length;
+      let processed = 0;
+      const totalRecipients = contacts.length;
       // Contatos que receberam de fato, acumulados para a marcação de tag no fim.
       const contatosEnviados: string[] = [];
 
-      for (let i = 0; i < recipients.length; i += SEND_BATCH_SIZE) {
-        const batch = recipients.slice(i, i + SEND_BATCH_SIZE);
+      for (;;) {
+        const { data: claimed, error: claimError } = await supabase.rpc(
+          'claim_broadcast_recipients',
+          { p_broadcast_id: broadcast.id, p_limit: SEND_BATCH_SIZE },
+        );
+        if (claimError) {
+          throw new Error(`Failed to claim broadcast recipients: ${claimError.message}`);
+        }
+        const claimedIds = ((claimed ?? []) as { id: string }[]).map((c) => c.id);
+        if (claimedIds.length === 0) break;
+
+        // Busca por id a cada lote (e não a lista toda antes do loop): o
+        // PostgREST corta selects grandes, e um id reservado que ficasse
+        // fora da lista não seria enviado nem liberado.
+        const { data: batchRows, error: batchError } = await supabase
+          .from('broadcast_recipients')
+          .select('*, contact:contacts(*)')
+          .in('id', claimedIds);
+        if (batchError || !batchRows) {
+          throw new Error('Failed to fetch broadcast recipients');
+        }
+        const batch = batchRows;
+        processed += claimedIds.length;
+
+        const customValueIndex = await fetchCustomValueIndex(
+          supabase,
+          batch
+            .map((r) => r.contact?.id)
+            .filter((id): id is string => Boolean(id)),
+        );
 
         const apiRecipients = batch
           .filter((r) => r.contact?.phone)
@@ -453,7 +477,17 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
               : [],
           }));
 
-        if (apiRecipients.length === 0) continue;
+        if (apiRecipients.length === 0) {
+          // Lote reservado só com contatos sem telefone: falha aqui mesmo
+          // para não deixar as linhas presas na reserva.
+          await supabase
+            .from('broadcast_recipients')
+            .update({ status: 'failed', error_message: 'No phone number on contact' })
+            .in('id', claimedIds)
+            .eq('status', 'pending')
+            .is('whatsapp_message_id', null);
+          continue;
+        }
 
         try {
           const res = await fetch('/api/whatsapp/broadcast', {
@@ -482,14 +516,15 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
             const result = phone ? resultsByPhone.get(phone) : undefined;
 
             if (!result) {
-              failedCount++;
               await supabase
                 .from('broadcast_recipients')
                 .update({
                   status: 'failed',
                   error_message: 'No phone number on contact',
                 })
-                .eq('id', recipient.id);
+                .eq('id', recipient.id)
+                .eq('status', 'pending')
+                .is('whatsapp_message_id', null);
               continue;
             }
 
@@ -497,46 +532,64 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
               // Só quem REALMENTE recebeu entra na marcação: a tag responde
               // "com quem falamos", e template que falhou não é contato feito.
               if (recipient.contact_id) contatosEnviados.push(recipient.contact_id);
-              await supabase
-                .from('broadcast_recipients')
-                .update({
-                  status: 'sent',
-                  sent_at: new Date().toISOString(),
-                  whatsapp_message_id: result.whatsapp_message_id ?? null,
-                  error_message: null,
-                })
-                .eq('id', recipient.id);
+              // Envio feito sem registro volta a ser elegível quando o lease
+              // vence (e o cron reenviaria): tenta algumas vezes e, se não
+              // gravar, para o loop em vez de seguir enviando.
+              let recordError: string | null = null;
+              for (let attempt = 0; attempt < RECORD_SENT_ATTEMPTS; attempt++) {
+                const { error } = await supabase
+                  .from('broadcast_recipients')
+                  .update({
+                    status: 'sent',
+                    sent_at: new Date().toISOString(),
+                    whatsapp_message_id: result.whatsapp_message_id ?? null,
+                    error_message: null,
+                  })
+                  .eq('id', recipient.id)
+                  .eq('status', 'pending')
+                  .is('whatsapp_message_id', null);
+                recordError = error?.message ?? null;
+                if (!recordError) break;
+              }
+              if (recordError) {
+                throw new RecordSentError(
+                  `Failed to record sent recipient ${recipient.id}: ${recordError}`,
+                );
+              }
             } else {
-              failedCount++;
               await supabase
                 .from('broadcast_recipients')
                 .update({
                   status: 'failed',
                   error_message: result.error ?? 'Unknown error',
                 })
-                .eq('id', recipient.id);
+                .eq('id', recipient.id)
+                .eq('status', 'pending')
+                .is('whatsapp_message_id', null);
             }
           }
         } catch (err) {
+          // Falha ao gravar um envio feito não pode virar 'failed' do lote:
+          // sobe direto e interrompe o disparo.
+          if (err instanceof RecordSentError) throw err;
           for (const recipient of batch) {
-            failedCount++;
             await supabase
               .from('broadcast_recipients')
               .update({
                 status: 'failed',
                 error_message: err instanceof Error ? err.message : 'Unknown error',
               })
-              .eq('id', recipient.id);
+              .eq('id', recipient.id)
+              .eq('status', 'pending')
+              .is('whatsapp_message_id', null);
           }
         }
 
         const progressPct =
-          30 + Math.round(((i + batch.length) / totalRecipients) * 60);
+          30 + Math.min(60, Math.round((processed / totalRecipients) * 60));
         setProgress(progressPct);
 
-        if (i + SEND_BATCH_SIZE < recipients.length) {
-          await sleep(SEND_BATCH_DELAY_MS);
-        }
+        await sleep(SEND_BATCH_DELAY_MS);
       }
 
       // ── Step 4.5: Marca a tag do disparo nos contatos alcançados ──
@@ -559,11 +612,27 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
       // Aggregate counts are maintained by the DB trigger (migration
       // 003); we only flip the final status here.
       setProgress(95);
-      const finalStatus = failedCount === totalRecipients ? 'failed' : 'sent';
-      await supabase
-        .from('broadcasts')
-        .update({ status: finalStatus })
-        .eq('id', broadcast.id);
+      // O cron pode estar com parte dos destinatários reservada: enquanto houver
+      // 'pending', a broadcast fica 'sending' e quem drenar o último fecha.
+      // Status final pelo sent_count do trigger, que soma os envios de todos
+      // os remetentes.
+      const { count: remaining } = await supabase
+        .from('broadcast_recipients')
+        .select('id', { count: 'exact', head: true })
+        .eq('broadcast_id', broadcast.id)
+        .eq('status', 'pending');
+      if ((remaining ?? 0) === 0) {
+        const { data: totals } = await supabase
+          .from('broadcasts')
+          .select('sent_count')
+          .eq('id', broadcast.id)
+          .maybeSingle();
+        const finalStatus = (totals?.sent_count ?? 0) > 0 ? 'sent' : 'failed';
+        await supabase
+          .from('broadcasts')
+          .update({ status: finalStatus })
+          .eq('id', broadcast.id);
+      }
 
       setProgress(100);
       return broadcast.id;

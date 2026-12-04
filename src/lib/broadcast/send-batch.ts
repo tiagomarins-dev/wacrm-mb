@@ -31,6 +31,14 @@ export interface SendRecipientsArgs {
   /** Row do template (carregada e validada pelo chamador), p/ montar header/botões. */
   templateRow?: MessageTemplate | null
   recipients: BroadcastRecipientInput[]
+  /**
+   * Chamado logo após cada destinatário (sucesso ou falha), com o índice no
+   * array de entrada. O lote só termina depois que todos os callbacks dele
+   * resolvem, e um callback que lança interrompe os lotes seguintes. Permite
+   * gravar o resultado um a um: se o processo cair no meio, só os envios em
+   * curso ficam sem registro, em vez do tick inteiro.
+   */
+  onResult?: (index: number, result: BroadcastResult) => Promise<void>
 }
 
 /** Envios simultâneos por lote dentro de um tick do cron. */
@@ -59,6 +67,7 @@ export async function sendRecipients(
     language,
     templateRow,
     recipients,
+    onResult,
   } = args
 
   // Envia um destinatário: sanitiza, valida e tenta as variantes do telefone.
@@ -129,7 +138,15 @@ export async function sendRecipients(
   const results: BroadcastResult[] = []
   for (let i = 0; i < recipients.length; i += SEND_CONCURRENCY) {
     const chunk = recipients.slice(i, i + SEND_CONCURRENCY)
-    results.push(...(await Promise.all(chunk.map(enviaUm))))
+    results.push(
+      ...(await Promise.all(
+        chunk.map(async (recipient, j) => {
+          const result = await enviaUm(recipient)
+          await onResult?.(i + j, result)
+          return result
+        }),
+      )),
+    )
   }
 
   const sentCount = results.filter((r) => r.status === 'sent').length
